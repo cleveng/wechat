@@ -1,65 +1,22 @@
-use std::{any::TypeId, str::FromStr};
-
-use crate::OfficialAccount;
-
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use url::Url;
 use urlencoding::encode;
 
-pub(crate) const QR_CREATE_URL: &str =
-    "https://api.weixin.qq.com/cgi-bin/qrcode/create?access_token=";
+use crate::OfficialAccount;
+use crate::common::ensure_ok;
+use crate::error::Result;
+
+pub(crate) const QR_CREATE_URL: &str = "https://api.weixin.qq.com/cgi-bin/qrcode/create";
 pub(crate) const QR_IMG_URL: &str = "https://mp.weixin.qq.com/cgi-bin/showqrcode?ticket=";
-
-#[cfg(test)]
-mod tests {
-    use uuid::Uuid;
-
-    use crate::{
-        Config, OfficialAccount,
-        official_account::qrcode::{self, TicketRequest},
-    };
-    use std::env;
-
-    #[tokio::test]
-    #[ignore]
-    async fn get_qr_ticket() {
-        dotenv::dotenv().ok();
-
-        let appid = env::var("APPID").expect("APPID not set");
-        let app_secret = env::var("APP_SECRET").expect("APP_SECRET not set");
-        let redis_url = env::var("REDIS_URL").expect("REDIS_URL not set");
-
-        let config = Config {
-            appid: appid.clone(),
-            app_secret: app_secret.clone(),
-            token: "wechat".to_string(),
-            encoding_aes_key: None,
-        };
-        let account = OfficialAccount::new(config, redis_url);
-
-        let key = format!("login:{}", Uuid::new_v4().to_string());
-
-        let scene = qrcode::TicketScene {
-            scene_id: None,
-            scene_str: Some(key.clone()),
-        };
-        let params = TicketRequest {
-            expire_seconds: 200000,
-            action_name: qrcode::TicketActionName::QrStrScene,
-            action_info: qrcode::TicketActionInfo { scene },
-        };
-
-        let at = account.get_qr_ticket(params).await;
-        println!("get_qr_ticket: {:#?}", at.unwrap().show_qrcode());
-    }
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TicketActionName {
-    QrScene, // => QR_SCENE
-    QrStrScene,
-    QrLimitScene,
-    QrLimitStrScene,
+    QrScene,         // => QR_SCENE
+    QrStrScene,      // => QR_STR_SCENE
+    QrLimitScene,    // => QR_LIMIT_SCENE
+    QrLimitStrScene, // => QR_LIMIT_STR_SCENE
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -77,7 +34,9 @@ pub struct TicketScene {
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct TicketRequest {
-    pub expire_seconds: u64,
+    /// 临时二维码的有效期（秒）；永久二维码不传该字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expire_seconds: Option<u64>,
     pub action_name: TicketActionName,
     pub action_info: TicketActionInfo,
 }
@@ -89,51 +48,69 @@ pub struct TicketResponse {
     pub url: String,
 }
 
-pub fn build_tmp_qr_request<T>(exp: u64, scene: T) -> TicketRequest
-where
-    T: 'static + ToString + FromStr,
-    <T as FromStr>::Err: std::fmt::Debug,
-{
-    let type_id = TypeId::of::<T>();
-    let mut ticket_scene = TicketScene {
-        scene_id: None,
-        scene_str: None,
-    };
-
-    let action_name;
-
-    if type_id == TypeId::of::<String>() || type_id == TypeId::of::<&str>() {
-        action_name = TicketActionName::QrStrScene;
-        ticket_scene.scene_str = Some(scene.to_string());
-    } else {
-        action_name = TicketActionName::QrScene;
-        let parsed_id = scene
-            .to_string()
-            .parse::<u32>()
-            .expect("scene parse failed");
-        ticket_scene.scene_id = Some(parsed_id);
+impl TicketRequest {
+    fn new(action_name: TicketActionName, expire_seconds: Option<u64>, scene: TicketScene) -> Self {
+        Self {
+            expire_seconds,
+            action_name,
+            action_info: TicketActionInfo { scene },
+        }
     }
 
-    let expire_seconds = exp.clamp(60, 2592000);
+    fn str_scene(scene: impl Into<String>) -> TicketScene {
+        TicketScene {
+            scene_id: None,
+            scene_str: Some(scene.into()),
+        }
+    }
 
-    TicketRequest {
-        expire_seconds,
-        action_name,
-        action_info: TicketActionInfo {
-            scene: ticket_scene,
-        },
+    fn id_scene(scene_id: u32) -> TicketScene {
+        TicketScene {
+            scene_id: Some(scene_id),
+            scene_str: None,
+        }
+    }
+
+    /// 临时二维码（`QR_STR_SCENE`）：字符串场景值，最长 64 字节。
+    /// `expire_seconds` 会被限制在 60~2592000 秒。
+    pub fn temporary_str_scene(expire_seconds: u64, scene: impl Into<String>) -> Self {
+        Self::new(
+            TicketActionName::QrStrScene,
+            Some(expire_seconds.clamp(60, 2592000)),
+            Self::str_scene(scene),
+        )
+    }
+
+    /// 临时二维码（`QR_SCENE`）：数字场景值。
+    pub fn temporary_scene(expire_seconds: u64, scene_id: u32) -> Self {
+        Self::new(
+            TicketActionName::QrScene,
+            Some(expire_seconds.clamp(60, 2592000)),
+            Self::id_scene(scene_id),
+        )
+    }
+
+    /// 永久二维码（`QR_LIMIT_STR_SCENE`）：字符串场景值，最长 64 字节。
+    pub fn forever_str_scene(scene: impl Into<String>) -> Self {
+        Self::new(
+            TicketActionName::QrLimitStrScene,
+            None,
+            Self::str_scene(scene),
+        )
+    }
+
+    /// 永久二维码（`QR_LIMIT_SCENE`）：数字场景值。
+    pub fn forever_scene(scene_id: u32) -> Self {
+        Self::new(
+            TicketActionName::QrLimitScene,
+            None,
+            Self::id_scene(scene_id),
+        )
     }
 }
 
 impl TicketResponse {
-    /// Generates a URL to display the QR code using the ticket.
-    ///
-    /// This function encodes the ticket and constructs a URL that can be used to
-    /// view the QR code associated with the provided ticket.
-    ///
-    /// # Returns
-    ///
-    /// * A `String` representing the URL to display the QR code.
+    /// 生成展示二维码图片的 URL。
     pub fn show_qrcode(&self) -> String {
         let ticket = encode(&self.ticket);
         format!("{}{}", QR_IMG_URL, ticket)
@@ -142,38 +119,58 @@ impl TicketResponse {
 
 impl OfficialAccount {
     /// [Create a QR code ticket for the official account](https://developers.weixin.qq.com/doc/offiaccount/Account_Management/Generating_a_Parametric_QR_Code.html)
-    ///
-    /// This function creates a QR code ticket for the official account and returns
-    /// a string representing the ticket.
-    ///
-    /// # Errors
-    ///
-    /// * Returns an error if the HTTP request fails or returns a non-success status,
-    ///   or if the response cannot be deserialized into a `String`.
-    pub async fn get_qr_ticket(
-        &self,
-        req: TicketRequest,
-    ) -> Result<TicketResponse, Box<dyn std::error::Error>> {
-        println!("req: {:#?}", &req);
+    pub async fn get_qr_ticket(&self, req: TicketRequest) -> Result<TicketResponse> {
         let token = self.token().await?;
 
-        let url = format!("{}{}", QR_CREATE_URL, token);
-        let response = match self.client.post(url).json(&req).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                println!("json err: {:#?}", e);
-                return Err(e.into());
-            }
+        let mut url = Url::parse(QR_CREATE_URL)?;
+        url.query_pairs_mut().append_pair("access_token", &token);
+
+        let value: Value = self
+            .core
+            .client
+            .post(url)
+            .json(&req)
+            .send()
+            .await?
+            .json()
+            .await?;
+        ensure_ok(&value)?;
+        Ok(serde_json::from_value(value)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use crate::{Config, OfficialAccount, TokenStore, official_account::qrcode::TicketRequest};
+    use std::env;
+
+    #[tokio::test]
+    async fn get_qr_ticket() {
+        dotenv::dotenv().ok();
+
+        let (Ok(appid), Ok(app_secret), Ok(redis_url)) = (
+            env::var("APPID"),
+            env::var("APP_SECRET"),
+            env::var("REDIS_URL"),
+        ) else {
+            eprintln!("skip: APPID/APP_SECRET/REDIS_URL not set");
+            return;
         };
 
-        let result = match response.json::<TicketResponse>().await {
-            Ok(r) => r,
-            Err(e) => {
-                println!("json err: {:#?}", e);
-                return Err(e.into());
-            }
+        let config = Config {
+            appid,
+            app_secret,
+            token: "wechat".to_string(),
+            encoding_aes_key: None,
         };
+        let account = OfficialAccount::new(config, TokenStore::redis(&redis_url).unwrap());
 
-        Ok(result)
+        let key = format!("login:{}", Uuid::new_v4());
+        let params = TicketRequest::temporary_str_scene(200000, key);
+
+        let at = account.get_qr_ticket(params).await;
+        println!("get_qr_ticket: {:#?}", at.unwrap().show_qrcode());
     }
 }

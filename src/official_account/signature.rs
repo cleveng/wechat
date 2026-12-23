@@ -16,34 +16,27 @@ mod tests {
     }
 }
 
+/// 公众号消息推送 / URL 验证的查询参数。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WechatQuery {
-    timestamp: String,
-    nonce: String,
-    signature: String,
-    echostr: Option<String>, // 验证时才需要
+    pub timestamp: String,
+    pub nonce: String,
+    pub signature: String,
+    /// 验证时才需要
+    pub echostr: Option<String>,
 }
 
 impl OfficialAccount {
-    /// Checks the signature of the WeChat request to ensure it is
-    /// sent by WeChat.
-    ///
-    /// # Arguments
-    ///
-    /// * `query` - A `WechatQuery` containing the timestamp, nonce, and signature.
-    ///
-    /// # Returns
-    ///
-    /// * `true` if the signature matches, `false` otherwise.
+    /// 校验微信请求签名，确保请求来自微信服务器。
     pub async fn request_validate(&self, query: WechatQuery) -> bool {
-        let sha1 = signature(&self.config.token, &query.timestamp, &query.nonce);
+        let sha1 = signature(&self.core.config.token, &query.timestamp, &query.nonce);
         sha1 == query.signature
     }
 }
 
-/// [消息解密](https://developers.weixin.qq.com/doc/offiaccount/Message_Management/Message_encryption_and_decryption_instructions.html)
+/// [消息签名](https://developers.weixin.qq.com/doc/offiaccount/Message_Management/Message_encryption_and_decryption_instructions.html)
 pub fn signature(token: &str, timestamp: &str, nonce: &str) -> String {
-    let mut params = vec![token.to_string(), timestamp.to_string(), nonce.to_string()];
+    let mut params = [token.to_string(), timestamp.to_string(), nonce.to_string()];
     params.sort();
 
     let combined = params.join("");

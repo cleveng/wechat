@@ -5,6 +5,7 @@
         "deadpool",
         "dotenv",
         "echostr",
+        "JSCODE",
         "MINIPROGRAMPAGE",
         "qrscene",
         "reqwest",

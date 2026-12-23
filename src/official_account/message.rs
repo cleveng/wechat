@@ -7,10 +7,11 @@ use actix_web::{
     FromRequest, HttpRequest,
     dev::Payload,
     error,
-    web::{self},
+    web::{self, Data},
 };
 
-use super::signature::signature;
+use super::signature::{WechatQuery, signature};
+use crate::OfficialAccount;
 
 pub struct MsgType;
 
@@ -96,15 +97,10 @@ pub struct MessageHandler {
     pub message: WechatMessage,
 }
 
-impl MessageHandler {
-    pub fn to_string(
-        &self,
-        message: &WeChatResponse,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        match se::to_string(message) {
-            Ok(s) => Ok(s),
-            Err(e) => Err(e.into()),
-        }
+impl WeChatResponse {
+    /// 将回复消息序列化为 XML 字符串。
+    pub fn to_xml(&self) -> crate::error::Result<String> {
+        Ok(se::to_string(self)?)
     }
 }
 
@@ -129,38 +125,44 @@ impl WechatMessage {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct WechatQuery {
-    timestamp: String,
-    nonce: String,
-    signature: String,
-    echostr: Option<String>, // 验证时才需要
-}
-
 impl FromRequest for MessageHandler {
     type Error = actix_web::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self, Self::Error>>>>;
 
+    /// 需要在 actix 应用中注册 `Data<OfficialAccount>`，
+    /// 用于读取消息校验 token：
+    ///
+    /// ```ignore
+    /// App::new().app_data(Data::new(account))
+    /// ```
     fn from_request(req: &HttpRequest, payload: &mut Payload) -> Self::Future {
+        let account = match req.app_data::<Data<OfficialAccount>>() {
+            Some(data) => data.clone(),
+            None => {
+                return Box::pin(async move {
+                    Err(error::ErrorInternalServerError(
+                        "OfficialAccount is not registered in app data",
+                    ))
+                });
+            }
+        };
+
+        let query = match web::Query::<WechatQuery>::from_query(req.query_string()) {
+            Ok(q) => q.into_inner(),
+            Err(e) => {
+                return Box::pin(async move {
+                    Err(error::ErrorBadRequest(format!(
+                        "Failed to parse query parameters: {e}"
+                    )))
+                });
+            }
+        };
+
         let fut = web::Bytes::from_request(req, payload);
 
-        let query_future = web::Query::<WechatQuery>::from_query(req.query_string())
-            .map(|q| q.into_inner())
-            .map_err(|e| {
-                actix_web::error::ErrorBadRequest(format!(
-                    "Failed to parse query parameters: {}",
-                    e
-                ))
-            });
-
         Box::pin(async move {
-            let query = match query_future {
-                Ok(q) => q,
-                Err(e) => return Err(e),
-            };
-
-            // TODO: token use official account
-            if query.signature != signature("wechat", &query.timestamp, &query.nonce) {
+            let expected = signature(&account.core.config.token, &query.timestamp, &query.nonce);
+            if query.signature != expected {
                 return Err(error::ErrorUnauthorized("Invalid signature"));
             }
 
@@ -168,7 +170,7 @@ impl FromRequest for MessageHandler {
             let xml_str = String::from_utf8_lossy(&bytes);
 
             let message = from_str::<WechatMessage>(&xml_str)
-                .map_err(|e| error::ErrorBadRequest(format!("Invalid XML input: {}", e)))?;
+                .map_err(|e| error::ErrorBadRequest(format!("Invalid XML input: {e}")))?;
 
             Ok(MessageHandler { message })
         })
